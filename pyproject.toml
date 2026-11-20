@@ -1,21 +1,8 @@
-[tool.poetry]
-name = "sample-centralized-tagging-controls"
-version = "0.1.0"
-description = "Dictionary-driven tag compliance and remediation with AWS Config, Lambda, DynamoDB and Systems Manager"
-authors = ["Gabor Schulz", "Mohamed Othman"]
-package-mode = false
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 
-[tool.poetry.dependencies]
-python = "^3.10"
-boto3 = "^1.21.35"
-
-[tool.poetry.dev-dependencies]
-black = {version = "^22.3.0", allow-prereleases = true}
-
-[build-system]
-requires = ["poetry-core>=1.0.0"]
-build-backend = "poetry.core.masonry.api"
+# Tool configuration only. This sample has no packaged Python project: the Lambda
+# functions are built by AWS SAM and the tests run with `pip install -r tests/requirements.txt`.
 
 [tool.bandit]
 exclude_dirs = ["tests", "migrations", ".aws-sam"]
-

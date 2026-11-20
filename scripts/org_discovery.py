@@ -209,6 +209,14 @@ def generate_starter_rules(tag_keys, resource_types=None):
     return rules
 
 
+def csv_safe(value):
+    """Neutralize spreadsheet formula injection: account names and tag values come
+    from your organization and may start with =, +, - or @, which Excel and
+    similar tools would run as a formula when the CSV is opened."""
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
 def write_csv(report, path):
     """Write a CSV summary of accounts and their tags."""
     import csv
@@ -228,7 +236,7 @@ def write_csv(report, path):
         for acct in report["Accounts"]:
             row = [acct["Id"], acct["Name"], acct["Status"], ou_map.get(acct["Id"], "Root")]
             row += [acct.get("Tags", {}).get(k, "") for k in all_tag_keys]
-            writer.writerow(row)
+            writer.writerow([csv_safe(cell) for cell in row])
 
 
 def main():
