@@ -1,0 +1,37 @@
+[
+  {
+    "ResourceType": "AWS::EC2::*",
+    "Tag": "Environment",
+    "Enabled": true,
+    "Required": true,
+    "Values": ["Production", "Staging", "Development"],
+    "AccountIds": [],
+    "DefaultValue": "Development"
+  },
+  {
+    "ResourceType": "AWS::*",
+    "Tag": "CostCenter",
+    "Enabled": true,
+    "Required": true,
+    "ValuePattern": "^CC-[0-9]{4}$",
+    "AccountIds": [],
+    "DefaultValue": "CC-0000"
+  },
+  {
+    "ResourceType": "AWS::*",
+    "Tag": "team",
+    "Enabled": true,
+    "Required": true,
+    "Values": ["ops"],
+    "AccountIds": [],
+    "DefaultValue": "ops"
+  },
+  {
+    "ResourceType": "AWS::*",
+    "Tag": "Project",
+    "Enabled": true,
+    "Required": true,
+    "ValuePattern": "^.+$",
+    "AccountIds": []
+  }
+]

@@ -1,0 +1,33 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Create the Tagging Dictionary AWS Config rule in member accounts
+
+Parameters:
+  LambdaArn:
+    Type: String
+    Description: >
+      ARN of the validation function deployed in the central account
+      (stack output ValidationFunctionArn).
+  ExecutionRoleName:
+    Type: String
+    Default: "TaggingDictionaryConfigRuleExecutionRole"
+    AllowedPattern: "^[\\w+=,.@-]{1,64}$"
+    Description: Name of the execution role in this account. Must match the role StackSet.
+
+Resources:
+  TaggingConfigRule:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      Scope:
+        ComplianceResourceTypes:
+          - AWS::EC2::SecurityGroup
+          - AWS::EC2::Volume
+          - AWS::EC2::Instance
+      InputParameters: {"ExecutionRole": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExecutionRoleName}"}
+      Source:
+        Owner: "CUSTOM_LAMBDA"
+        SourceDetails:
+          - EventSource: "aws.config"
+            MessageType: "ConfigurationItemChangeNotification"
+        SourceIdentifier: !Ref LambdaArn

@@ -1,0 +1,33 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Create a role that lets the Tagging Dictionary validation function put Config evaluations
+
+Parameters:
+  ValidationFunctionRoleArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:iam::[0-9]{12}:role/[\\w+=,.@/-]+$"
+    Description: >
+      ARN of the IAM role of the validation function in the account where the
+      Tagging Dictionary stack is deployed (stack output ValidationFunctionIamRole).
+  ExecutionRoleName:
+    Type: String
+    Default: "TaggingDictionaryConfigRuleExecutionRole"
+    AllowedPattern: "^[\\w+=,.@-]{1,64}$"
+    Description: Name of the role to create. Must match the ExecutionRoleName parameter of the main stack.
+
+Resources:
+  ConfigRuleExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref ExecutionRoleName
+      Description: Role to put Config evaluations
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref ValidationFunctionRoleArn
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSConfigRulesExecutionRole'

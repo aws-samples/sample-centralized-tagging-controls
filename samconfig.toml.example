@@ -1,0 +1,27 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+version = 0.1
+
+# EXAMPLE deploy configuration. Copy it to `samconfig.toml`, adjust the values for
+# your environment, then deploy with a single non-interactive command:
+#
+#   cp samconfig.toml.example samconfig.toml
+#   sam build && sam deploy
+#
+# This file contains NO credentials. The AWS account and Region a deploy targets
+# come from your active AWS credentials/profile at runtime, never from this file.
+#
+# `samconfig.toml` itself is gitignored so each user keeps a local copy.
+
+[default.deploy.parameters]
+stack_name = "tagging-dict"          # choose your own stack name; use it in the README commands
+# region = "<your-region>"               # optional; defaults to your AWS profile's Region
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = true                 # review the changeset before applying
+
+# CreateConfigAggregator defaults to "false", which is safe to deploy in ANY account.
+# Set it to "true" ONLY when deploying into the AWS Organizations management
+# account (or a Config delegated-administrator account); anywhere else the
+# aggregator resource fails and rolls back the stack. See the README.
+parameter_overrides = "RemediationDocumentName=\"SetRequiredTagsForTaggingDict\" ExecutionRoleName=\"TaggingDictionaryConfigRuleExecutionRole\" CreateConfigAggregator=\"false\" EnableOrganizationSync=\"false\" ConfigAggregatorName=\"TaggingDictAggregator\""

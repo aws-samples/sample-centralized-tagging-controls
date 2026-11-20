@@ -1,0 +1,514 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Tagging Dictionary: dictionary-driven tag compliance and remediation using
+  AWS Config, AWS Lambda, Amazon DynamoDB and AWS Systems Manager Automation.
+
+# More info about Globals: https://github.com/awslabs/serverless-application-model/blob/master/docs/globals.rst
+Globals:
+  Function:
+    Timeout: 30
+
+Parameters:
+  RemediationDocumentName:
+    Type: String
+    Default: "SetRequiredTagsForTaggingDict"
+    Description: >
+      Name of the SSM Automation document that applies default tag values.
+      Document names are unique per account and Region, so override this if you
+      deploy the stack more than once in the same account and Region.
+  ExecutionRoleName:
+    Type: String
+    Default: "TaggingDictionaryConfigRuleExecutionRole"
+    AllowedPattern: "^[\\w+=,.@-]{1,64}$"
+    Description: >
+      Name of the IAM role that the validation function assumes to report Config
+      evaluations and that SSM Automation uses for remediation. In a
+      multi-account deployment, use the same name in the StackSet templates.
+      Override it if you deploy the stack more than once in the same account.
+  CreateConfigAggregator:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      Whether to create an organization-wide AWS Config aggregator. Only set to
+      "true" when deploying into the AWS Organizations management account or a
+      Config delegated-administrator account with trusted access enabled.
+      Leaving it "false" (the default) lets the stack deploy cleanly in any
+      account. For production, prefer provisioning the aggregator once as
+      separate org-level infrastructure and reusing it (see README).
+  MemberExecutionRoleArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Optional, for multi-account deployments. Comma-separated ARNs of the execution
+      roles in your member accounts (for example
+      arn:aws:iam::111122223333:role/TaggingDictionaryConfigRuleExecutionRole).
+      The validation function may assume only these roles and the role in this
+      account. Leave empty for a single-account deployment.
+  EnableOrganizationSync:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      Whether to run the scheduled function (every 4 hours) that copies your AWS
+      Organizations accounts into the OrganizationTable. Only set to "true" in the
+      AWS Organizations management account or a delegated administrator account;
+      elsewhere the function fails on every run.
+  ConfigAggregatorName:
+    Type: String
+    Default: "TaggingDictAggregator"
+    Description: >
+      Name of the Config aggregator to create (only used when
+      CreateConfigAggregator is "true"). Override to avoid collisions with an
+      existing aggregator in the account.
+
+
+Conditions:
+  ShouldCreateAggregator: !Equals [!Ref CreateConfigAggregator, "true"]
+  ShouldSyncOrganization: !Equals [!Ref EnableOrganizationSync, "true"]
+  HasMemberExecutionRoles: !Not [!Equals [!Join ["", !Ref MemberExecutionRoleArns], ""]]
+
+
+Resources:
+  TagDictionaryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions: 
+        - 
+          AttributeName: "ResourceType"
+          AttributeType: "S"
+        - 
+          AttributeName: "Tag"
+          AttributeType: "S"
+      KeySchema: 
+        - 
+          AttributeName: "ResourceType"
+          KeyType: "HASH"
+        - 
+          AttributeName: "Tag"
+          KeyType: "RANGE"
+      ProvisionedThroughput:
+        ReadCapacityUnits: "1"
+        WriteCapacityUnits: "1"
+      # Encryption at rest with the AWS managed key (alias/aws/dynamodb).
+      SSESpecification:
+        SSEEnabled: true
+      # Point-in-time recovery guards against accidental deletes and overwrites.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  OrganizationTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: "AccountId"
+          AttributeType: "S"
+      KeySchema:
+        - AttributeName: "AccountId"
+          KeyType: "HASH"
+      ProvisionedThroughput:
+        ReadCapacityUnits: "1"
+        WriteCapacityUnits: "1"
+      # Encryption at rest with the AWS managed key (alias/aws/dynamodb).
+      SSESpecification:
+        SSEEnabled: true
+      # Point-in-time recovery guards against accidental deletes and overwrites.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  ValidationFunction:
+    Type: AWS::Serverless::Function # More info about Function Resource: https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md#awsserverlessfunction
+    Properties:
+      CodeUri: validation_function/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TagDictionaryTable
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName:
+              !Ref TagDictionaryTable
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/ResourceGroupsandTagEditorReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSConfigRulesExecutionRole'
+        - Version: "2012-10-17"
+          Statement:
+            # Only the execution role in this account...
+            - Effect: Allow
+              Action:
+                - 'sts:AssumeRole'
+              Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExecutionRoleName}'
+            # ...plus the execution roles you list for member accounts (optional).
+            - !If
+              - HasMemberExecutionRoles
+              - Effect: Allow
+                Action:
+                  - 'sts:AssumeRole'
+                Resource: !Ref MemberExecutionRoleArns
+              - !Ref AWS::NoValue
+
+  FetchOrgFunction:
+    Type: AWS::Serverless::Function # More info about Function Resource: https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md#awsserverlessfunction
+    Properties:
+      CodeUri: fetch_org_function/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrganizationTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              !Ref OrganizationTable
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSOrganizationsReadOnlyAccess'
+      Events:
+        FetchOrgFunctionSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: "rate(4 hours)"
+            Name: FetchOrgFunctionSchedule
+            Enabled: !If [ShouldSyncOrganization, true, false]
+
+  TaggingConfigRule:
+    DependsOn: ConfigPermission
+    Type: AWS::Config::ConfigRule
+    Properties: 
+      Scope:
+        ComplianceResourceTypes: 
+          - AWS::EC2::SecurityGroup
+          - AWS::EC2::Volume
+          - AWS::EC2::Instance
+      InputParameters: {"ExecutionRole": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExecutionRoleName}"}
+      Source:
+        Owner: "CUSTOM_LAMBDA"
+        SourceDetails: 
+          - 
+            EventSource: "aws.config"
+            MessageType: "ConfigurationItemChangeNotification"
+        SourceIdentifier: !GetAtt ValidationFunction.Arn
+
+  ConfigPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ValidationFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: config.amazonaws.com
+      # Only AWS Config in this account may invoke the function. For a
+      # multi-account deployment, add one permission per member account (see README).
+      SourceAccount: !Ref AWS::AccountId
+
+  TaggingRemediationDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: !Ref RemediationDocumentName
+      DocumentType: Automation
+      DocumentFormat: YAML
+      UpdateMethod: NewVersion
+      Content:
+        description: |
+          ### Tagging Dictionary remediation
+
+          ## What does this document do?
+          This document dynamically queries the Tagging Dictionary DynamoDB table to determine
+          which tags are required for a resource, then applies missing tags using their DefaultValue.
+
+          ## Input Parameters
+          * TagDictionaryTable: (Required) The name of the DynamoDB tagging dictionary table.
+          * ResourceIds: (Required) The resource IDs provided by Config.
+          * ConfigRule: (Required) The name of the Config rule by which this document is triggered.
+          * AutomationAssumeRole: (Optional) The ARN of the role that allows Automation to perform the actions on your behalf.
+
+          ## Output Parameters
+          * SetRequiredTags.SuccessfulResources: A list of the resources that were successfully tagged.
+          * SetRequiredTags.FailedResources: A mapList of the resources where tagging failed and the reason for the failure.
+        schemaVersion: '0.3'
+        assumeRole: '{{ AutomationAssumeRole }}'
+        parameters:
+          TagDictionaryTable:
+            type: String
+            description: (Required) The name of the DynamoDB tagging dictionary table.
+          AutomationAssumeRole:
+            type: String
+            description: (Optional) The ARN of the role that allows Automation to perform the actions on your behalf.
+            default: ''
+            allowedPattern: ^arn:aws(-cn|-us-gov)?:iam::\d{12}:role\/[\w+=,.@_\/-]+|^$
+          ConfigRule:
+            type: String
+            description: (Required) Name of the AWS Config rule
+          ResourceIds:
+            type: StringList
+            description: (Required) The ResourceIds of the resources to add the tags to.
+            minItems: 1
+            displayType: textarea
+        mainSteps:
+          - description: |
+              ## SetRequiredTags
+              Queries the tagging dictionary for required tags with default values,
+              determines which are missing from the resource, and applies them.
+            name: SetRequiredTags
+            action: aws:executeScript
+            timeoutSeconds: 600
+            isCritical: true
+            isEnd: true
+            onFailure: Abort
+            inputs:
+              Runtime: python3.11
+              Handler: set_required_tags_handler
+              InputPayload:
+                TagDictionaryTable: '{{TagDictionaryTable}}'
+                ResourceIds: '{{ResourceIds}}'
+                ConfigRule: '{{ConfigRule}}'
+              Script: |
+                import boto3
+                from boto3.dynamodb.conditions import Key
+
+
+                def get_resource_info(config_rule, resource_id):
+                    """Get resource ARN and type from Config."""
+                    config = boto3.client("config")
+                    next_token = ''
+                    try:
+                        qualifier = None
+                        while next_token is not None:
+                            response = config.get_compliance_details_by_config_rule(
+                                ConfigRuleName=config_rule, NextToken=next_token
+                            )
+                            next_token = response.get('NextToken')
+                            for r in response.get('EvaluationResults', []):
+                                q = r.get('EvaluationResultIdentifier', {}).get('EvaluationResultQualifier', {})
+                                if q.get('ResourceId') == resource_id:
+                                    qualifier = q
+                                    break
+                            if qualifier:
+                                break
+
+                        history = config.get_resource_config_history(
+                            resourceType=qualifier['ResourceType'], resourceId=resource_id
+                        )
+                        item = history['configurationItems'][0]
+                        return item['arn'], qualifier['ResourceType']
+                    except Exception as ex:
+                        print(f'Error getting resource info: {ex}')
+                        return None, None
+
+
+                def get_required_tags_from_dictionary(table_name, resource_type, existing_tags):
+                    """Query DDB for all matching rules with DefaultValue set, filtered by Project."""
+                    dynamodb = boto3.resource('dynamodb')
+                    table = dynamodb.Table(table_name)
+
+                    # Build wildcard resource type keys (e.g. AWS::*, AWS::EC2::*, AWS::EC2::Instance)
+                    parts = resource_type.split('::')
+                    keys = []
+                    for i in range(len(parts) - 1):
+                        keys.append('::'.join(parts[:i+1]) + '::*')
+                    keys.append(resource_type)
+
+                    project = existing_tags.get('Project')
+                    tags_to_apply = {}
+                    for key in keys:
+                        response = table.query(KeyConditionExpression=Key('ResourceType').eq(key))
+                        for item in response.get('Items', []):
+                            if not (item.get('Enabled') and item.get('Required') and item.get('DefaultValue')):
+                                continue
+                            pf = item.get('ProjectFilter', [])
+                            if pf and (not project or project not in pf):
+                                continue
+                            tags_to_apply[item['Tag']] = item['DefaultValue']
+
+                    return tags_to_apply
+
+
+                def get_existing_tags(resource_arn):
+                    """Get current tags on the resource."""
+                    client = boto3.client('resourcegroupstaggingapi')
+                    response = client.get_resources(ResourceARNList=[resource_arn])
+                    tags = {}
+                    for resource in response.get('ResourceTagMappingList', []):
+                        for tag in resource.get('Tags', []):
+                            tags[tag['Key']] = tag['Value']
+                    return tags
+
+
+                def set_required_tags_handler(event, context):
+                    client = boto3.client('resourcegroupstaggingapi')
+                    successful_resources = []
+                    failed_resources = []
+
+                    table_name = event['TagDictionaryTable']
+                    config_rule = event['ConfigRule']
+                    resource_ids = event['ResourceIds']
+
+                    for resource_id in resource_ids:
+                        arn, resource_type = get_resource_info(config_rule, resource_id)
+                        if not arn:
+                            failed_resources.append({'ResourceId': resource_id, 'error': 'Resource ARN not found'})
+                            continue
+
+                        # Get required tags with defaults from dictionary
+                        existing_tags = get_existing_tags(arn)
+                        required_tags = get_required_tags_from_dictionary(table_name, resource_type, existing_tags)
+                        if not required_tags:
+                            print(f'{resource_id}: No remediable rules (no DefaultValue set)')
+                            failed_resources.append({'ResourceId': resource_id, 'error': 'No rules with DefaultValue found'})
+                            continue
+
+                        # Only apply tags that are missing
+                        missing_tags = {k: v for k, v in required_tags.items() if k not in existing_tags}
+
+                        if not missing_tags:
+                            print(f'{resource_id}: All required tags already present')
+                            successful_resources.append(arn)
+                            continue
+
+                        print(f'{resource_id}: Applying missing tags: {missing_tags}')
+                        try:
+                            response = client.tag_resources(ResourceARNList=[arn], Tags=missing_tags)
+                            if response.get('FailedResourcesMap'):
+                                err = response['FailedResourcesMap'][arn]['ErrorMessage']
+                                print(f'FAILURE = {err}')
+                                failed_resources.append({'ResourceArn': arn, 'error': err})
+                            else:
+                                print(f'SUCCESS = {arn}')
+                                successful_resources.append(arn)
+                        except Exception as e:
+                            print(f'EXCEPTION = {e}')
+                            failed_resources.append({'ResourceArn': arn, 'error': str(e)})
+
+                    return {
+                        'successful_resources': successful_resources,
+                        'failed_resources': failed_resources
+                    }
+            outputs:
+              - Name: SuccessfulResources
+                Selector: $.Payload.successful_resources
+                Type: StringList
+              - Name: FailedResources
+                Selector: $.Payload.failed_resources
+                Type: MapList
+        outputs:
+          - SetRequiredTags.SuccessfulResources
+          - SetRequiredTags.FailedResources
+
+  TaggingConfigRemediation:
+    Type: AWS::Config::RemediationConfiguration
+    Properties:
+      ConfigRuleName: !Ref TaggingConfigRule
+      TargetId: !Ref TaggingRemediationDocument
+      TargetType: SSM_DOCUMENT
+      Parameters:
+        AutomationAssumeRole:
+          StaticValue:
+            Values:
+              - !GetAtt TaggingDictionaryConfigRuleExecutionRole.Arn
+        ConfigRule:
+          StaticValue:
+            Values:
+              - !Ref TaggingConfigRule
+        ResourceIds:
+          ResourceValue:
+            Value: "RESOURCE_ID"
+        TagDictionaryTable:
+          StaticValue:
+            Values:
+              - !Ref TagDictionaryTable
+
+  TaggingDictionaryConfigRuleExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref ExecutionRoleName
+      Description: Role used to put Config evaluations and to apply default tags
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # The validation function assumes this role to report evaluations.
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt ValidationFunctionRole.Arn
+            Action: 'sts:AssumeRole'
+          # SSM Automation assumes this role to run the remediation document.
+          - Effect: Allow
+            Principal:
+              Service: ssm.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSConfigRulesExecutionRole'
+      Policies:
+        - PolicyName: 'tagResources'
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Intentional wildcard: the Resource Groups Tagging API does not support
+              # resource-level permissions or resource-type condition keys for these
+              # actions. The role can only change tags on resource types for which the
+              # role also holds the service's own tagging permission, and the
+              # ec2CreateTags policy below limits that to EC2 resources in this account.
+              - Effect: Allow
+                Action:
+                  - 'tag:GetResources'
+                  - 'tag:TagResources'
+                Resource: '*'
+        - PolicyName: 'ec2CreateTags'
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: 'ec2:CreateTags'
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:*/*'
+        - PolicyName: 'dynamoDBReadTagDictionary'
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'dynamodb:Query'
+                  - 'dynamodb:GetItem'
+                Resource: !GetAtt TagDictionaryTable.Arn
+
+  ConfigAggregator:
+    Type: AWS::Config::ConfigurationAggregator
+    Condition: ShouldCreateAggregator
+    Properties:
+      ConfigurationAggregatorName: !Ref ConfigAggregatorName
+      OrganizationAggregationSource:
+        AllAwsRegions: false
+        AwsRegions:
+          - !Ref AWS::Region
+        RoleArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig"
+
+Outputs:
+  # ServerlessRestApi is an implicit API created out of Events key under Serverless::Function
+  # Find out more about other implicit resources you can reference within SAM
+  # https://github.com/awslabs/serverless-application-model/blob/master/docs/internals/generated_resources.rst#api
+  ValidationFunctionArn:
+    Description: "ValidationFunction ARN"
+    Value: !GetAtt ValidationFunction.Arn
+  ValidationFunctionName:
+    Description: "ValidationFunction Name"
+    Value: !Ref ValidationFunction
+  ValidationFunctionIamRole:
+    Description: "Implicit IAM Role created for ValidationFunction"
+    Value: !GetAtt ValidationFunctionRole.Arn
+  TagDictionaryTable:
+    Description: "Dictionary table ARN"
+    Value: !GetAtt TagDictionaryTable.Arn
+  OrganizationTable:
+    Description: "Organization table ARN"
+    Value: !GetAtt OrganizationTable.Arn
+  TaggingConfigRule:
+    Description: "TaggingConfigRule ARN"
+    Value: !GetAtt TaggingConfigRule.Arn
+
+
+# https://aws.amazon.com/blogs/devops/how-to-centrally-manage-aws-config-rules-across-multiple-aws-accounts/
+# https://aws.amazon.com/blogs/mt/managing-aws-organizations-accounts-using-aws-config-and-aws-cloudformation-stacksets/
