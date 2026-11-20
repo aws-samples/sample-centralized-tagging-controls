@@ -32,6 +32,22 @@ class TestIsTagChange:
         nothing to diff against, so it must always be checked."""
         assert is_tag_change(None) is True
 
+    def test_create_diff_without_tags_is_a_tag_change(self):
+        """Regression: AWS Config reports a new resource with changeType CREATE.
+        An untagged new resource has no Tags entries, but it must still be checked."""
+        diff = {
+            "changeType": "CREATE",
+            "changedProperties": {"Configuration.GroupName": {"changeType": "CREATE"}},
+        }
+        assert is_tag_change(diff) is True
+
+    def test_update_diff_without_tag_entries_is_not_a_tag_change(self):
+        diff = {
+            "changeType": "UPDATE",
+            "changedProperties": {"Configuration.InstanceType": {"changeType": "UPDATE"}},
+        }
+        assert is_tag_change(diff) is False
+
     def test_diff_with_tag_change(self):
         diff = {"changedProperties": {"Tags.CostCenter": {"changeType": "CREATE"}}}
         assert is_tag_change(diff) is True
@@ -129,6 +145,25 @@ class TestLambdaHandlerShortCircuit:
         mock_check_compliance.assert_not_called()
         evaluation = mocked_aws.put_evaluations.call_args.kwargs["Evaluations"][0]
         assert evaluation["ComplianceType"] == Compliance.NOT_APPLICABLE.value
+
+    def test_new_untagged_resource_with_create_diff_runs_full_check(self, mocked_aws, monkeypatch):
+        """Regression found in a live deployment: AWS Config sends a CREATE diff for a
+        new resource. A new untagged resource must be evaluated and reported as
+        non-compliant, not skipped as NOT_APPLICABLE."""
+        mock_check_compliance = MagicMock(return_value=(Compliance.NON_COMPLIANT, "missing required tag"))
+        monkeypatch.setattr("app.check_compliance", mock_check_compliance)
+
+        diff = {
+            "changeType": "CREATE",
+            "changedProperties": {"Configuration.GroupName": {"changeType": "CREATE"}},
+        }
+        event = make_event(configuration_item_diff=diff, resource_tags_present=False)
+
+        lambda_handler(event, None)
+
+        mock_check_compliance.assert_called_once()
+        evaluation = mocked_aws.put_evaluations.call_args.kwargs["Evaluations"][0]
+        assert evaluation["ComplianceType"] == Compliance.NON_COMPLIANT.value
 
     def test_new_resource_with_null_diff_runs_full_check(self, mocked_aws, monkeypatch):
         """A brand-new resource (first configuration item, diff is None) must

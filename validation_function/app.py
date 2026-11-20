@@ -26,16 +26,24 @@ def check_compliance(configuration_item: Dict, rule_parameters: Dict) -> tuple:
 
 def is_tag_change(configuration_item_diff: Optional[Dict]) -> bool:
     """Return True if this change notification is for a brand-new resource
-    (no prior configuration item to diff against, so it must always be
-    checked) or if the diff shows a tag was added, removed, or edited.
+    (it must always be checked, even when it carries no tags) or if the diff
+    shows a tag was added, removed, or edited.
 
     Returns False only when the resource already existed AND the diff shows
     no tag-related change — e.g. an instance resize, stop/start, or a volume
     attach/detach on a resource that was already evaluated before.
+
+    AWS Config describes a newly recorded resource with a diff whose
+    ``changeType`` is ``CREATE``. An untagged new resource has no ``Tags``
+    entries in ``changedProperties``, so the change type must be checked first.
     """
     if configuration_item_diff is None:
-        # First-ever configuration item for this resource (e.g. a fresh
-        # launch) — nothing to diff against, so always check it.
+        # No diff at all: nothing to compare against, so always check it.
+        return True
+
+    if configuration_item_diff.get("changeType") == "CREATE":
+        # First configuration item for this resource (for example a fresh
+        # launch), tagged or not.
         return True
 
     changed_properties = configuration_item_diff.get("changedProperties", {})
